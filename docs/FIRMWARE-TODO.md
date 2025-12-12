@@ -8,7 +8,12 @@ This document lists the firmware modifications required in this Arduino/ESP32 pr
 
 **Target State:** Full bidirectional communication with JSON protocol, command handling, and safety failsafes.
 
-**Prerequisite:** Read the iOS app project documentation in `docs/ios-app-project/` before starting implementation.
+**Prerequisite:** The iOS app project documentation (`docs/ios-app-project/`) should be created before or during implementation. Key documents needed:
+- `BLE-PROTOCOL-SPEC.md` - Define exact JSON message formats for commands/telemetry/acks
+- `SAFETY-CONSIDERATIONS.md` - Document safety requirements (referenced as SCR-1, etc.)
+- `APP-REQUIREMENTS.md` - iOS app functional requirements
+
+**Note:** This TODO document includes inline protocol definitions. The separate spec documents are for cross-referencing and iOS developer handoff.
 
 ---
 
@@ -16,67 +21,135 @@ This document lists the firmware modifications required in this Arduino/ESP32 pr
 
 These features are MANDATORY before the iOS app can safely control the device.
 
-### TASK 1: Implement BLE Heartbeat Watchdog
-
-**Requirement:** SCR-1 from SAFETY-CONSIDERATIONS.md
+### TASK 1: Implement BLE Safety Mechanisms
 
 **Why:** Prevents runaway heating if iOS app crashes, phone backgrounded, or BLE disconnects.
+
+**Design Philosophy:**
+- The machine has a physical E-STOP button for true emergencies
+- The firmware has a 10-minute overall timeout as ultimate failsafe
+- BLE safety should be graceful, not disruptive to normal operation
+- Temporary connection drops shouldn't abort a heating session
+
+**Two-Layer BLE Safety:**
+1. **Heartbeat Watchdog (when connected):** If no heartbeat received for 5 seconds while connected, trigger safe shutdown
+2. **Disconnect Grace Period:** If BLE disconnects during heating, allow 60 seconds for reconnection before safe shutdown
 
 **Implementation:**
 
 **File: config.h**
-Add constant:
+Add constants:
 ```cpp
 // BLE Safety
-constexpr unsigned long BLE_HEARTBEAT_TIMEOUT_MS = 5000;  // 5 seconds
+constexpr unsigned long BLE_HEARTBEAT_TIMEOUT_MS = 5000;   // 5 seconds while connected
+constexpr unsigned long BLE_DISCONNECT_GRACE_MS = 60000;   // 60 seconds grace period on disconnect
 ```
 
 **File: plastic-melter.ino**
-Add global variable (around line 44, near other globals):
+Add global variables (near other globals, after line 21):
 ```cpp
-unsigned long lastBLEHeartbeat = 0;  // Timestamp of last heartbeat from iOS
+unsigned long lastBLEHeartbeat = 0;      // Timestamp of last heartbeat from iOS
+unsigned long bleDisconnectTime = 0;     // Timestamp when BLE disconnected (0 if connected)
+bool wasHeatingOnDisconnect = false;     // Track if we were heating when disconnect occurred
 ```
 
 **File: plastic-melter.ino**
-Add check in `loop()` function (around line 164, before heater control logic):
+Update `onConnect` callback in `MyServerCallbacks` class:
 ```cpp
-// BLE Heartbeat Watchdog - SAFETY CRITICAL
+void onConnect(BLEServer* pServer) {
+    deviceConnected = true;
+    lastBLEHeartbeat = millis();  // Initialize heartbeat timestamp
+    bleDisconnectTime = 0;        // Clear disconnect timer
+    wasHeatingOnDisconnect = false;
+}
+```
+
+**File: plastic-melter.ino**
+Update `onDisconnect` callback in `MyServerCallbacks` class:
+```cpp
+void onDisconnect(BLEServer* pServer) {
+    deviceConnected = false;
+
+    // Track disconnect time if we were in an active heating state
+    if (state == RUNNING || state == WARMUP) {
+        bleDisconnectTime = millis();
+        wasHeatingOnDisconnect = true;
+    }
+
+    pServer->startAdvertising();  // Restart advertising for reconnection
+}
+```
+
+**File: plastic-melter.ino**
+Add BLE safety checks in `loop()` function (before the main state switch):
+```cpp
+// ============== BLE SAFETY CHECKS ==============
+
+// Safety Check 1: Heartbeat timeout while connected
 if (deviceConnected && (state == RUNNING || state == WARMUP)) {
     if (millis() - lastBLEHeartbeat > BLE_HEARTBEAT_TIMEOUT_MS) {
-        // No heartbeat received for 5 seconds - safety shutdown
-        heaterWrite(false);
-        heating = false;
-        state = ERROR;
+        // No heartbeat received for 5 seconds - safe shutdown
+        triggerBLESafetyShutdown("BLE TIMEOUT", "No heartbeat from app");
+    }
+}
 
-        display.clearDisplay();
-        display.setCursor(0, 0);
-        display.println("ERROR: BLE TIMEOUT");
-        display.println("No heartbeat from app");
-        display.println("Power cycle to reset");
-        display.display();
-
-        // Stop BLE advertising to prevent reconnection
-        pServer->getAdvertising()->stop();
+// Safety Check 2: Disconnect grace period expired
+if (!deviceConnected && wasHeatingOnDisconnect && bleDisconnectTime > 0) {
+    if (millis() - bleDisconnectTime > BLE_DISCONNECT_GRACE_MS) {
+        // 60 seconds since disconnect - safe shutdown
+        triggerBLESafetyShutdown("BLE DISCONNECTED", "Reconnect timeout expired");
+        wasHeatingOnDisconnect = false;  // Prevent repeated triggers
     }
 }
 ```
 
 **File: plastic-melter.ino**
-Initialize heartbeat on connection (add to `onConnect` callback around line 58):
+Add helper function for safe shutdown (add before `setup()`):
 ```cpp
-void onConnect(BLEServer* pServer) {
-    deviceConnected = true;
-    lastBLEHeartbeat = millis();  // Initialize heartbeat timestamp
+// Forward declarations for BLE command handling (defined later)
+void handleBLECommand(const std::string& jsonString);
+void sendBLEAck(int cmdId, bool success, const char* message);
+void sendBLETelemetry();
+void sendBLEConnectionInfo();
+
+// BLE Safety shutdown - graceful, allows recovery after power cycle
+void triggerBLESafetyShutdown(const char* title, const char* reason) {
+    heaterWrite(false);
+    state = ERROR;
+
+    display.clearDisplay();
+    display.setCursor(0, 0);
+    display.println(title);
+    display.println(reason);
+    display.println("");
+    display.println("Power cycle to reset");
+    display.display();
+
+    // Keep advertising so user can reconnect and see status
+    // (but heater stays off until power cycle)
 }
 ```
 
 **Testing:**
-1. Connect iOS app (or nRF Connect)
-2. Start sending `{"id":1,"cmd":"heartbeat"}` every 2 seconds
-3. Stop sending heartbeat
-4. Verify ERROR state after exactly 5 seconds
-5. Verify heater disabled
-6. Verify display shows "BLE TIMEOUT" error
+1. **Heartbeat timeout test:**
+   - Connect iOS app (or nRF Connect)
+   - Start sending `{"id":1,"cmd":"heartbeat"}` every 2 seconds
+   - Stop sending heartbeat
+   - Verify ERROR state after 5 seconds
+   - Verify heater disabled, display shows "BLE TIMEOUT"
+
+2. **Disconnect grace period test:**
+   - Connect and start heating
+   - Disconnect BLE (turn off Bluetooth on phone)
+   - Verify heating continues for up to 60 seconds
+   - If not reconnected within 60s, verify safe shutdown
+   - Verify display shows "BLE DISCONNECTED"
+
+3. **Reconnection within grace period:**
+   - Connect and start heating
+   - Disconnect BLE
+   - Reconnect within 60 seconds
+   - Verify heating resumes normally (no shutdown)
 
 ---
 
@@ -88,7 +161,18 @@ void onConnect(BLEServer* pServer) {
 
 **File: plastic-melter.ino**
 
-**Step 2.1:** Uncomment lines 79-83:
+**Step 2.1:** Add BLE2902 include and enable TX notifications descriptor:
+```cpp
+// Add to includes at top of file:
+#include <BLE2902.h>
+
+// In setup(), after creating pTxCharacteristic, uncomment/add:
+pTxCharacteristic->addDescriptor(new BLE2902());
+```
+
+**Note on BLE2902:** This descriptor (Client Characteristic Configuration Descriptor) allows the iOS app to enable/disable notifications. Some BLE stacks require it; iOS CoreBluetooth works without it but having it is best practice.
+
+**Step 2.2:** Uncomment RX characteristic creation in `setup()`:
 ```cpp
 BLECharacteristic *pRxCharacteristic = pService->createCharacteristic(
     CHARACTERISTIC_UUID_RX,
@@ -97,7 +181,7 @@ BLECharacteristic *pRxCharacteristic = pService->createCharacteristic(
 pRxCharacteristic->setCallbacks(new MyRxCallbacks());
 ```
 
-**Step 2.2:** Implement MyRxCallbacks class (add after `MyServerCallbacks` class, around line 62):
+**Step 2.3:** Implement MyRxCallbacks class (add after `MyServerCallbacks` class):
 ```cpp
 class MyRxCallbacks : public BLECharacteristicCallbacks {
     void onWrite(BLECharacteristic *pCharacteristic) {
@@ -369,7 +453,16 @@ Currently `MAX_TEMP_SAFE_TESTING` is a compile-time constant in config.h. To all
 
 **File: plastic-melter.ino**
 
-**Step 5.1:** Create new `sendBLETelemetry()` function (replace `sendBLELog` around line 176):
+**Step 5.0:** Add global variables for ADC diagnostics (near other globals):
+```cpp
+// ADC diagnostic values (updated each loop, used by telemetry)
+int g_rawADC = 0;
+float g_voltage = 0.0f;
+float g_resistance = 0.0f;
+bool g_heating = false;  // Current heating state for telemetry
+```
+
+**Step 5.1:** Create new `sendBLETelemetry()` function (add before `setup()`):
 
 ```cpp
 void sendBLETelemetry() {
@@ -382,7 +475,7 @@ void sendBLETelemetry() {
 
     JsonObject data = telemetryDoc.createNestedObject("data");
     data["temp_c"] = inputTemp;
-    data["heating"] = heating;
+    data["heating"] = g_heating;
 
     // State to string
     const char* stateStr = "UNKNOWN";
@@ -396,9 +489,9 @@ void sendBLETelemetry() {
 
     data["pid_output"] = (int)pidOutput;
     data["runtime_sec"] = (millis() - runStart) / 1000;
-    data["adc_raw"] = rawADC;
-    data["voltage_v"] = (rawADC * 3.3) / 4095.0;
-    data["resistance_ohm"] = (int)resistance;
+    data["adc_raw"] = g_rawADC;
+    data["voltage_v"] = g_voltage;
+    data["resistance_ohm"] = (int)g_resistance;
 
     String jsonString;
     serializeJson(telemetryDoc, jsonString);
@@ -408,21 +501,38 @@ void sendBLETelemetry() {
 }
 ```
 
-**Step 5.2:** Remove old `sendBLELog()` calls in `loop()` (lines 176-178)
-
-**Step 5.3:** Add new telemetry call in `loop()` (around line 170, after display update):
+**Step 5.2:** Update `loop()` to populate global diagnostic variables (replace local variable declarations):
 ```cpp
-// Send BLE telemetry every loop iteration (~200ms due to display refresh)
+// In loop(), replace local rawADC/voltage/resistance declarations with:
+inputTemp = readTemperature();
+
+// Update global ADC diagnostics for telemetry
+g_rawADC = analogRead(PIN_NTC);
+g_voltage = g_rawADC * (3.3 / 4095.0);
+g_resistance = (NTC_SERIES_OHMS * g_voltage) / (3.3 - g_voltage);
+```
+
+**Step 5.3:** Remove old `sendBLELog()` calls in `loop()` and add telemetry call:
+```cpp
+// At end of loop(), before delay():
+// Remove: sendBLELog(String("Raw ADC: ") + rawADC + ...);
+// Remove: sendBLELog(String("Heating: ") + heating + ...);
+
+// Add: Update heating state and send telemetry
+g_heating = heating;  // Update global for telemetry
 sendBLETelemetry();
 ```
 
-**Step 5.4:** Send connection message on connect (add to `onConnect` callback):
+**Step 5.4:** Update `onConnect` callback (merge with Task 1 changes):
 ```cpp
 void onConnect(BLEServer* pServer) {
     deviceConnected = true;
-    lastBLEHeartbeat = millis();
+    lastBLEHeartbeat = millis();       // From Task 1
+    bleDisconnectTime = 0;             // From Task 1
+    wasHeatingOnDisconnect = false;    // From Task 1
 
-    // Send connection message with current config
+    // Send connection message with current config (slight delay for stability)
+    delay(100);
     sendBLEConnectionInfo();
 }
 
@@ -689,8 +799,13 @@ All code is in `plastic-melter.ino` - this works but is getting large.
 - BLEDevice.h - ESP32 BLE stack
 - BLEServer.h - BLE server
 - BLEUtils.h - BLE utilities
-- BLE2902.h - BLE descriptor
+- BLE2902.h - BLE descriptor (needs to be uncommented/added)
 - PID_v1.h - PID controller
+
+**Note on PID_v1 Getter Methods:**
+Task 4 uses `myPID.GetKp()`, `myPID.GetKi()`, `myPID.GetKd()`. These methods exist in PID_v1 library versions 1.2.0+. Verify your installed version supports them:
+- Arduino IDE: Check Library Manager for PID by Brett Beauregard
+- If getters unavailable, store PID values in separate global variables when setting them
 
 ---
 
@@ -698,7 +813,7 @@ All code is in `plastic-melter.ino` - this works but is getting large.
 
 | Task | Estimated Time | Priority |
 |------|----------------|----------|
-| Task 1: Heartbeat Watchdog | 1-2 hours | 🔴 Critical |
+| Task 1: BLE Safety Mechanisms | 1-2 hours | 🔴 Critical |
 | Task 2: Enable RX Characteristic | 30 minutes | 🔴 Critical |
 | Task 3: Command Handler with JSON | 2-3 hours | 🔴 Critical |
 | Task 4: Individual Command Handlers | 2-3 hours | 🟡 High |
@@ -732,9 +847,9 @@ The firmware modifications will be considered complete when:
 
 **Recommended sequence for implementing tasks:**
 
-1. **FIRST:** Task 1 (Heartbeat Watchdog) - Safety critical
-2. **SECOND:** Task 2 (Enable RX) - Enables command reception
-3. **THIRD:** Task 3 (Command Handler) - Core command routing
+1. **FIRST:** Task 1 (BLE Safety Mechanisms) - Safety critical (heartbeat + disconnect grace period)
+2. **SECOND:** Task 2 (Enable RX) - Enables command reception + BLE2902 descriptor
+3. **THIRD:** Task 3 (Command Handler) - Core command routing with JSON
 4. **FOURTH:** Task 4 (Command Handlers) - Individual command logic
 5. **FIFTH:** Task 5 (JSON Telemetry) - Complete bidirectional protocol
 6. **SIXTH:** Testing Phase 1 & 2 - Validate without heating
@@ -743,19 +858,26 @@ The firmware modifications will be considered complete when:
 
 **Rationale:** Safety features first, then communication infrastructure, then control features, then testing.
 
+**Important:** Test both heartbeat timeout AND disconnect grace period before enabling heater control.
+
 ---
 
 ## Notes and Warnings
 
 ### ⚠️ Safety Warnings
 
-1. **Test Heartbeat Watchdog First:** Before enabling heater control with BLE commands, thoroughly test that heartbeat timeout works. This is the primary safety mechanism.
+1. **Test BLE Safety Mechanisms First:** Before enabling heater control with BLE commands, thoroughly test:
+   - Heartbeat timeout (5 seconds while connected)
+   - Disconnect grace period (60 seconds reconnection window)
+   - Both should trigger safe shutdown correctly
 
 2. **Keep 50°C Safety Cap:** Do not increase `MAX_TEMP_SAFE_TESTING` until all BLE safety mechanisms are proven reliable in multiple test sessions.
 
-3. **Emergency Stop Testing:** Verify emergency stop works from iOS app, nRF Connect, and by simulating BLE disconnect. Test during active heating.
+3. **Physical E-STOP:** Remember the machine has a physical emergency stop button. BLE safety is a software layer; the E-STOP is the ultimate failsafe.
 
-4. **BLE Disconnect Scenarios:** Test all disconnect scenarios documented in SAFETY-CONSIDERATIONS.md (app crash, backgrounded, out of range, explicit disconnect).
+4. **Emergency Stop Testing:** Verify emergency stop command works from iOS app, nRF Connect, and during active heating.
+
+5. **BLE Disconnect Scenarios:** Test disconnect scenarios: app crash, phone backgrounded, out of BLE range, explicit disconnect. The 60-second grace period should handle brief interruptions gracefully.
 
 ### 📝 Implementation Notes
 
@@ -803,9 +925,10 @@ The firmware modifications will be considered complete when:
 If you encounter issues during implementation:
 
 1. **JSON Parsing Errors:** Check ArduinoJson version (requires v6.x, not v5 or v7)
-2. **BLE Connection Drops:** Increase `BLE_HEARTBEAT_TIMEOUT_MS` temporarily for debugging
+2. **BLE Connection Drops:** Increase `BLE_HEARTBEAT_TIMEOUT_MS` or `BLE_DISCONNECT_GRACE_MS` temporarily for debugging
 3. **Memory Issues:** Reduce `StaticJsonDocument` sizes or switch to `DynamicJsonDocument`
 4. **PID Instability:** After remote PID tuning, test extensively at 50°C before increasing temperature
+5. **Spurious Safety Shutdowns:** If disconnect grace period triggers too often, consider increasing `BLE_DISCONNECT_GRACE_MS` (default 60 seconds)
 
 ---
 
@@ -814,3 +937,4 @@ If you encounter issues during implementation:
 | Version | Date | Changes |
 |---------|------|---------|
 | 1.0 | 2025-01-XX | Initial firmware TODO specification |
+| 1.1 | 2025-12-11 | Added BLE disconnect grace period (60s), fixed variable scope issues, added forward declarations, BLE2902 descriptor, PID getter notes |

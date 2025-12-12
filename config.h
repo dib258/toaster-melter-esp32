@@ -33,3 +33,7 @@ constexpr unsigned long WINDOW_SIZE_MS = 5000UL; // PID relay window for SSR (5s
 constexpr double PID_KP = 0.8;   // Reduced for 50°C testing (was 2.0 for 175°C)
 constexpr double PID_KI = 2.5;   // Reduced for 50°C testing (was 5.0 for 175°C)
 constexpr double PID_KD = 0.5;   // Reduced for 50°C testing (was 1.0 for 175°C)
+
+// ===== BLE Safety =====
+constexpr unsigned long BLE_HEARTBEAT_TIMEOUT_MS = 5000;   // 5 seconds while connected
+constexpr unsigned long BLE_DISCONNECT_GRACE_MS = 60000;   // 60 seconds grace period on disconnect

@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 This is an ESP32-based temperature controller for a PET plastic bottle reprocessing system. The firmware ("ToasterMelterDebug") controls ~800W of mains-powered heating elements using PID temperature control, thermistor sensing, SSR switching, and an OLED display. BLE logging provides real-time diagnostics.
 
-**Current Status:** Firmware is functional but heater output is disabled (line 147) as a safety precaution. The system is ready for bench testing but not yet integrated with full hardware.
+**Current Status:** Firmware supports full bidirectional BLE communication with JSON protocol for iOS app integration. The heater is enabled with a 50°C safety cap for testing. BLE safety mechanisms (heartbeat watchdog, disconnect grace period) are implemented.
 
 ## Project Context and Motivation
 
@@ -103,12 +103,62 @@ The controller operates in four states (defined in `plastic-melter.ino`):
 **icons.h**
 - Contains 24x24 bitmap arrays for heating/not-heating icons in PROGMEM
 
-### BLE Debug Logging
+### BLE Bidirectional Communication
 
-The system initializes a BLE UART service (Nordic UART Service UUID) named "ToasterMelterDebug" for remote debugging:
-- TX Characteristic sends log messages via notify
-- Connect with nRF Connect or similar BLE terminal app
-- Logs include: raw ADC values, voltage, calculated resistance, temperature, state, and PID output
+The system implements a full bidirectional BLE UART service (Nordic UART Service UUID) named "ToasterMelterDebug":
+
+**TX Characteristic (ESP32 → iOS app):**
+- Sends JSON telemetry every 200ms with temperature, state, PID output, ADC diagnostics
+- Sends connection info on connect with firmware version and current config
+- Sends command acknowledgments with success/error status
+
+**RX Characteristic (iOS app → ESP32):**
+- Receives JSON commands from the app
+- Resets heartbeat timer on any received command
+- Routes commands to individual handlers
+
+**JSON Message Types:**
+```json
+// Telemetry (TX)
+{"type":"telemetry","timestamp":12345,"data":{"temp_c":45.2,"heating":true,"state":"RUNNING",...}}
+
+// Connection Info (TX)
+{"type":"connection","timestamp":12345,"data":{"firmware_version":"1.0.0","config":{...}}}
+
+// Acknowledgment (TX)
+{"type":"ack","timestamp":12345,"data":{"cmd_id":1,"status":"ok","message":"..."}}
+
+// Command (RX)
+{"id":1,"cmd":"heartbeat"}
+{"id":2,"cmd":"set_target_temp","value":45.0}
+```
+
+**Supported Commands:**
+- `heartbeat` - Keep-alive signal from app
+- `emergency_stop` - Immediate heater shutdown
+- `set_target_temp` - Change PID setpoint (50-250°C, limited by MAX_TEMP_SAFE_TESTING)
+- `set_max_temp_safe` - Not implemented (requires runtime config)
+- `set_pid_kp`, `set_pid_ki`, `set_pid_kd` - Adjust PID tuning
+- `reset_timeout` - Reset 10-minute safety timer
+
+### BLE Safety Mechanisms
+
+**Heartbeat Watchdog (5 seconds):**
+- When connected and in WARMUP/RUNNING state, requires heartbeat commands
+- If no command received for 5 seconds, triggers safe shutdown
+- Display shows "BLE TIMEOUT" error
+
+**Disconnect Grace Period (60 seconds):**
+- If BLE disconnects during active heating, allows 60 seconds for reconnection
+- If not reconnected within grace period, triggers safe shutdown
+- Display shows "BLE DISCONNECTED" error
+- Prevents disruption from temporary connection drops
+
+**Configuration (config.h):**
+```cpp
+constexpr unsigned long BLE_HEARTBEAT_TIMEOUT_MS = 5000;   // 5 seconds
+constexpr unsigned long BLE_DISCONNECT_GRACE_MS = 60000;   // 60 seconds
+```
 
 ### PID Control Loop
 
@@ -139,8 +189,11 @@ This project operates at **230V AC mains voltage** and **185°C temperatures**. 
 - **10-minute timeout:** Non-resettable timer in TIMEOUT state (requires power cycle)
 - **30-second warmup:** WARMUP state prevents heating until sensors stabilize
 - **NTC error detection:** Temperature must be between -10°C and 300°C (checked after warmup)
-- **ESP32 watchdog:** Automatic reset if main loop blocks (1.6s timeout)
-- **WiFi/Bluetooth disabled:** Reduces power consumption and potential interference
+- **50°C safety cap:** MAX_TEMP_SAFE_TESTING limits heating during development
+- **BLE heartbeat watchdog:** 5-second timeout triggers safe shutdown if app stops responding
+- **BLE disconnect grace:** 60-second reconnection window before shutdown
+- **Emergency stop command:** BLE command for immediate heater shutdown
+- **WiFi disabled:** Reduces power consumption and potential interference
 
 **Implementation Status:**
 - Firmware safety features are fully implemented and active
@@ -205,12 +258,16 @@ Uncomment `#define SIMULATE` in config.h to enable sawtooth temperature simulati
 ### Changing Display I2C Address
 If your OLED uses address 0x3D instead of 0x3C, update `OLED_I2C_ADDR` in config.h
 
-### Enabling Heater Control
-In plastic-melter.ino line 145-147, replace `heating = false;` with the PID-based heating logic:
+### Heater Control
+Heater control is enabled with a 50°C safety cap (MAX_TEMP_SAFE_TESTING in config.h). The PID control logic in `loop()` (around line 484-488):
 ```cpp
-heating = (pidOutput > now - windowStartTime);
-// heating = false;  // Remove this line
+if (inputTemp >= MAX_TEMP_SAFE_TESTING) {
+    heating = false;  // Safety cutoff
+} else {
+    heating = (pidOutput > now - windowStartTime);  // Normal PID control
+}
 ```
+To increase the safety cap for production use, modify `MAX_TEMP_SAFE_TESTING` in config.h after thorough testing.
 
 ## Dependencies
 
@@ -219,6 +276,7 @@ Required Arduino libraries (install via Library Manager):
 - Adafruit_SSD1306
 - PID_v1
 - SmoothThermistor
+- ArduinoJson (v6.x) - JSON parsing for BLE commands
 - Wire (built-in)
 - ESP32 BLE libraries (built-in to ESP32 core)
 
@@ -249,7 +307,10 @@ If you're unfamiliar with mains voltage work, **do not attempt hardware modifica
 
 ## Important Notes
 
-- The heater is currently **disabled** in code (line 147) as a safety measure
+- The heater is **enabled** with a 50°C safety cap (MAX_TEMP_SAFE_TESTING) for testing
+- BLE bidirectional communication requires ArduinoJson library (v6.x)
+- iOS app must send heartbeat commands every 2-3 seconds to prevent safety shutdown
 - I2C pins are explicitly set in setup(): Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL)
-- BLE logging provides detailed sensor diagnostics including raw ADC, voltage, and calculated resistance
-- Power optimization: WiFi stopped, BT classic disabled, only BLE active
+- BLE telemetry sends JSON with temperature, state, PID output, and ADC diagnostics
+- Power optimization: WiFi stopped, only BLE active
+- See `docs/FIRMWARE-TODO.md` for complete implementation specification
